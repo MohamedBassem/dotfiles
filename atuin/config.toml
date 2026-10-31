@@ -3,3 +3,10 @@ enter_accept = true
 
 [sync]
 records = true
+
+[daemon]
+enabled = true
+autostart = true
+
+[threads]
+capture = true
