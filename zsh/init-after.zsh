@@ -20,4 +20,6 @@ if [[ -f "$HOME/repos/google-cloud-sdk/completion.zsh.inc" ]]; then
 fi
 
 # Prezto's directory module unsets CLOBBER; let agent shells overwrite files with >.
-[[ -n $CLAUDECODE || -n $CODEX_THREAD_ID ]] && setopt CLOBBER
+# Agents write bash-style commands: split unquoted $vars on spaces, and don't
+# expand a leading = (`echo ===` would otherwise fail with "== not found").
+[[ -n $CLAUDECODE || -n $CODEX_THREAD_ID ]] && setopt CLOBBER SH_WORD_SPLIT NO_EQUALS
