@@ -6,7 +6,7 @@ records = true
 
 [daemon]
 enabled = true
-autostart = true
+autostart = false
 
 [threads]
 capture = true
