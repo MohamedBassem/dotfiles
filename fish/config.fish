@@ -6,12 +6,6 @@ if test -x "/home/linuxbrew/.linuxbrew/bin/brew"
     /home/linuxbrew/.linuxbrew/bin/brew shellenv fish | source
 end
 
-# Prefer Home Manager packages to duplicate Homebrew packages.
-fish_add_path --move --prepend --path \
-    "$HOME/.nix-profile/bin" \
-    "/etc/profiles/per-user/$USER/bin" \
-    "/run/current-system/sw/bin"
-
 if command -q direnv
     direnv hook fish | source
 end

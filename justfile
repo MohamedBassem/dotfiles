@@ -20,9 +20,3 @@ verify:
     mise bootstrap status --missing
     mise doctor
 
-# Temporary fallback for machines still using Nix.
-nix-check:
-    just --justfile nix/justfile --working-directory . check
-
-nix-switch:
-    just --justfile nix/justfile --working-directory . switch

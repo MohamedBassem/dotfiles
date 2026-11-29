@@ -6,7 +6,7 @@ Keep the checkout at `~/repos/dotfiles`.
 
 ## Setup
 
-macOS needs Xcode Command Line Tools. Install mise independently of Nix:
+macOS needs Xcode Command Line Tools. Install mise:
 
 ```sh
 curl -fsSL https://mise.run | MISE_VERSION=v2026.10.0 sh
@@ -15,9 +15,8 @@ cd ~/repos/dotfiles
 host=mac-mini # choose a profile from the table
 ```
 
-Before the first bootstrap, back up existing configs. Use `tar -h` to save the
-contents of Nix-managed symlinks. Move any existing `~/.config/mise` aside, and
-preserve custom SSH hosts in `~/.ssh/config.local`.
+Before the first bootstrap, back up existing configs, move any existing
+`~/.config/mise` aside, and preserve custom SSH hosts in `~/.ssh/config.local`.
 
 Link the configuration and save this machine's profile:
 
