@@ -79,6 +79,16 @@ vim.api.nvim_create_autocmd("LspAttach", {
 			end, "Toggle Inlay [H]ints")
 		end
 
+		-- Inline (ghost text) completions, e.g. from Copilot.
+		if client and client:supports_method(vim.lsp.protocol.Methods.textDocument_inlineCompletion, bufnr) then
+			vim.lsp.inline_completion.enable(true, { bufnr = bufnr })
+			vim.keymap.set("i", "<C-J>", function()
+				if not vim.lsp.inline_completion.get() then
+					return "<C-J>"
+				end
+			end, { buffer = bufnr, expr = true, desc = "LSP: Accept inline completion" })
+		end
+
 		-- Prefer LSP folding if client supports it
 		if client and client:supports_method("textDocument/foldingRange") then
 			local win = vim.api.nvim_get_current_win()
@@ -103,3 +113,4 @@ vim.diagnostic.config({
 -- Enable the LSPs here
 vim.lsp.enable('lua_ls')
 vim.lsp.enable('tailwindcss')
+vim.lsp.enable('copilot')

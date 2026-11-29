@@ -164,17 +164,6 @@ vim.keymap.set("n", "<leader>io", "<CMD>TSToolsOrganizeImports<CR>", { desc = "T
 -- Other
 vim.keymap.set("n", "<leader>o", "<CMD>Other<CR>", { desc = "Switch to the [O]ther file" })
 
--- Supermaven
-
-vim.keymap.set("i", "<C-J>", function()
-	local suggestion = require("supermaven-nvim.completion_preview")
-	if suggestion.has_suggestion() then
-		suggestion.on_accept_suggestion()
-	end
-end, {
-	desc = "Supermaven: Accept completion",
-})
-
 vim.keymap.set({ "n", "x", "o" }, "]]", function()
 	require("nvim-treesitter-textobjects.move").goto_next_start("@function.outer", "textobjects")
 end, { desc = "Next function" })
