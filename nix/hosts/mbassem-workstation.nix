@@ -53,7 +53,6 @@
         Environment = [
           "T3CODE_HOME=%h/.t3"
           "T3_BOOT_SERVICE_UNIT=t3code.service"
-          "T3CODE_HOST=0.0.0.0"
         ];
         ExecStart = "${pkgs.nodejs}/bin/node %h/.t3/runtime/service-launcher.mjs";
         KillMode = "mixed";
