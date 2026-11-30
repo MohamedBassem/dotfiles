@@ -9,6 +9,7 @@ submit-stack = !sl-submit-stack "$@"
 worktrees = !sl-share-worktree "$@"
 ls = log -r 'reverse(::.)' -T '{label("green", node|short)} {label("yellow", "[{date|age}]")}{if(bookmarks, label("red", " ({join(bookmarks, ", ")})"))}{if(remotenames, label("red", " ({join(remotenames, ", ")})"))} {desc|firstline}{label("blue", " [{author|person}]")}\n'
 sp = !sp "$@"
+cloud = !slcloud "$@"
 
 [pager]
 pager = hunk pager
@@ -27,3 +28,25 @@ pr-workflow = single
 # GitHub's native stack UI replaces the ReviewStack link Sapling otherwise
 # adds to every pull request body.
 pull-request-include-reviewstack = false
+
+# Commit-cloud-like sync via scripts/slcloud. Set the private backend repo in
+# local.conf ([slcloud] url = <git-url>), then `sl cloud join` in each
+# checkout. Hooks no-op in checkouts that never joined.
+[hooks]
+pre-smartlog.slcloud = slcloud hint
+post-commit.slcloud = slcloud sync --background
+post-amend.slcloud = slcloud sync --background
+post-rebase.slcloud = slcloud sync --background
+post-hide.slcloud = slcloud sync --background
+post-unhide.slcloud = slcloud sync --background
+post-histedit.slcloud = slcloud sync --background
+post-metaedit.slcloud = slcloud sync --background
+post-fold.slcloud = slcloud sync --background
+post-split.slcloud = slcloud sync --background
+post-absorb.slcloud = slcloud sync --background
+post-uncommit.slcloud = slcloud sync --background
+post-bookmark.slcloud = slcloud sync --background
+post-pull.slcloud = slcloud sync --background
+
+# Untracked per-machine settings; `sl config --user` would edit this repo.
+%include ~/.config/sapling/local.conf

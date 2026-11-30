@@ -1,0 +1,446 @@
+#!/usr/bin/env python3
+"""slcloud: commit-cloud-like sync of Sapling draft commits via a private git repo.
+
+Each workspace is one ref, refs/slcloud/<repo>/<workspace>, pointing at a
+snapshot commit whose parents are the workspace's draft heads and bookmark
+targets. Its tree holds state.json and Sapling's mutation (amend/rebase)
+history, so other checkouts can show replaced commits as obsolete.
+
+Config (sl config):
+  slcloud.url       git url of the private backend repo (required)
+  slcloud.reponame  repo id inside the backend (default: derived from paths.default)
+
+Hooks (global sapling config) call `sync --background` after history-changing
+commands and `hint` before smartlog; both no-op in repos that never ran `join`.
+"""
+
+import argparse
+import fcntl
+import getpass
+import json
+import os
+import re
+import socket
+import subprocess
+import sys
+import time
+
+ENV_SYNCING = "SLCLOUD_SYNCING"
+STATE_FILE = "slcloud.json"
+CLOUD_PATH = "slcloud"
+MAX_RETRIES = 5
+FETCH_INTERVAL = 60
+IDENT = {"GIT_AUTHOR_NAME": "slcloud", "GIT_AUTHOR_EMAIL": "slcloud@localhost",
+         "GIT_COMMITTER_NAME": "slcloud", "GIT_COMMITTER_EMAIL": "slcloud@localhost"}
+# Sapling-internal API, also used by Meta's commit cloud.
+MUT_EXPORT = ("import os; from sapling import mutation; "
+              "open(os.environ['SLCLOUD_MUT'], 'wb').write(mutation.bundle(repo, list(repo.nodes('draft()'))))")
+MUT_IMPORT = ("import os; from sapling import mutation; "
+              "mutation.unbundle(repo, open(os.environ['SLCLOUD_MUT'], 'rb').read())")
+
+
+class Error(Exception):
+    pass
+
+
+def run(cmd, cwd=None, input=None, check=True, env=None, stdout=subprocess.PIPE):
+    env = dict(os.environ, HGPLAIN="1", **{ENV_SYNCING: "1"}, **(env or {}))
+    p = subprocess.run(cmd, cwd=cwd, input=input, env=env, stdout=stdout,
+                       stderr=subprocess.PIPE, text=True)
+    if check and p.returncode != 0:
+        raise Error(f"{' '.join(cmd)} failed ({p.returncode}):\n{p.stderr.strip()}")
+    return p
+
+
+# Fast paths for hooks: no `sl` invocations, they cost ~100ms each.
+
+def find_dotdir(start):
+    d = os.path.abspath(start)
+    while True:
+        for c in (os.path.join(d, ".sl"), os.path.join(d, ".git", "sl")):
+            if os.path.isdir(c):
+                return c
+        parent = os.path.dirname(d)
+        if parent == d:
+            return None
+        d = parent
+
+
+def gitdir_of(dotdir):
+    try:
+        with open(os.path.join(dotdir, "store", "gitdir")) as f:
+            return os.path.normpath(os.path.join(dotdir, "store", f.read().strip()))
+    except FileNotFoundError:
+        return None
+
+
+def load_state(dotdir):
+    try:
+        with open(os.path.join(dotdir, STATE_FILE)) as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return None
+
+
+def save_state(dotdir, state):
+    tmp = os.path.join(dotdir, STATE_FILE + ".tmp")
+    with open(tmp, "w") as f:
+        json.dump(state, f, indent=2, sort_keys=True)
+    os.replace(tmp, os.path.join(dotdir, STATE_FILE))
+
+
+def spawn(dotdir, *args):
+    """Run slcloud detached, logging to the dotdir."""
+    log = open(os.path.join(dotdir, "slcloud.log"), "a")
+    subprocess.Popen([sys.executable, os.path.abspath(__file__), *args],
+                     stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+
+
+def cached_cloud(dotdir, state):
+    """Cloud state as of the last fetch, read from the local git store."""
+    gitdir = gitdir_of(dotdir)
+    sha = run(["git", f"--git-dir={gitdir}", "rev-parse", "-q", "--verify", state["ref"]],
+              check=False).stdout.strip()
+    if not sha or sha == state.get("snapshot"):
+        return None
+    p = run(["git", f"--git-dir={gitdir}", "cat-file", "-p", f"{sha}:state.json"], check=False)
+    return json.loads(p.stdout) if p.returncode == 0 else None
+
+
+def describe_incoming(state, cloud):
+    base = set(state["heads"])
+    heads = set(cloud["heads"])
+    bms = sum(1 for k, v in cloud["bookmarks"].items() if state["bookmarks"].get(k) != v)
+    parts = [f"{n} {what}" for n, what in ((len(heads - base), "new"), (len(base - heads), "removed"),
+                                          (bms, "bookmark changes")) if n]
+    age = int(time.time()) - cloud.get("time", 0)
+    ago = ("just now" if age < 60 else f"{age // 60}m ago" if age < 3600
+           else f"{age // 3600}h ago" if age < 86400 else f"{age // 86400}d ago")
+    return (f"slcloud: {state['workspace']} changed on {cloud.get('host', '?')} {ago}"
+            f" ({', '.join(parts) or 'updated'}); run `sl cloud sync`")
+
+
+def error_line(dotdir):
+    try:
+        with open(os.path.join(dotdir, "slcloud.error")) as f:
+            msg = f.read().strip().splitlines()
+    except FileNotFoundError:
+        return None
+    return f"slcloud: last sync failed: {msg[0] if msg else '?'} (see {dotdir}/slcloud.log)"
+
+
+class Repo:
+    def __init__(self, cwd):
+        self.root = run(["sl", "root"], cwd=cwd).stdout.strip()
+        self.dotdir = run(["sl", "root", "--dotdir"], cwd=cwd).stdout.strip()
+        self.gitdir = gitdir_of(self.dotdir)
+        if not self.gitdir:
+            raise Error("not a git-backed sapling repo")
+        self.url = self.config("slcloud.url")
+        if not self.url:
+            raise Error("slcloud.url not set (add [slcloud] url = <git-url> to ~/.config/sapling/local.conf)")
+        self.reponame = sanitize(self.config("slcloud.reponame") or repo_id(self.config("paths.default")))
+
+    def sl(self, *args, check=True, env=None):
+        return run(["sl", "--config", f"paths.{CLOUD_PATH}={self.url}", *args],
+                   cwd=self.root, check=check, env=env)
+
+    def git(self, *args, input=None, check=True, env=None, stdout=subprocess.PIPE):
+        return run(["git", f"--git-dir={self.gitdir}", *args], input=input, check=check, env=env, stdout=stdout)
+
+    def config(self, key):
+        return run(["sl", "config", key], cwd=self.root, check=False).stdout.strip()
+
+    def ref(self, ws):
+        return f"refs/slcloud/{self.reponame}/{ws}"
+
+    def path(self, name):
+        return os.path.join(self.dotdir, name)
+
+    def heads(self):
+        return set(self.sl("log", "-r", "heads(draft())", "-T", "{node}\n").stdout.split())
+
+    def wcparent(self):
+        return self.sl("log", "-r", ".", "-T", "{node}").stdout.strip()
+
+    def bookmarks(self):
+        out = self.sl("bookmarks", "-T", "{bookmark} {node}\n").stdout
+        return dict(line.split(" ", 1) for line in out.splitlines() if line)
+
+    def export_mutations(self):
+        """Mutation history of all drafts as a git blob id, or None."""
+        path = self.path("slcloud.mut")
+        p = self.sl("debugshell", "-c", MUT_EXPORT, env={"SLCLOUD_MUT": path}, check=False)
+        if p.returncode != 0:
+            print(f"slcloud: mutation export failed, skipping:\n{p.stderr.strip()}", file=sys.stderr)
+            return None
+        return self.git("hash-object", "-w", path).stdout.strip()
+
+    def import_mutations(self, blob):
+        path = self.path("slcloud.mut")
+        with open(path, "w") as f:
+            self.git("cat-file", "blob", blob, stdout=f)
+        p = self.sl("debugshell", "-c", MUT_IMPORT, env={"SLCLOUD_MUT": path}, check=False)
+        if p.returncode != 0:
+            print(f"slcloud: mutation import failed, skipping:\n{p.stderr.strip()}", file=sys.stderr)
+
+
+def sanitize(s):
+    s = re.sub(r"[^A-Za-z0-9._/-]+", "-", s)
+    s = re.sub(r"\.\.+|/{2,}", "-", s).strip("/.-")
+    return re.sub(r"\.git$", "", s) or "default"
+
+
+def repo_id(url):
+    # https://github.com/o/r.git, git@github.com:o/r.git, ssh://git@host/o/r -> host/o/r
+    m = re.match(r"^(?:[a-z+]+://)?(?:[^@/]+@)?([^/:]+)[:/](.+)$", url)
+    if m and not url.startswith("file:") and not url.startswith("/"):
+        return f"{m.group(1)}/{m.group(2)}"
+    return os.path.basename(url.rstrip("/")) or "default"
+
+
+def fetch_cloud(repo, ws):
+    """Returns (snapshot sha or "", {heads, bookmarks}, mutation blob or None)."""
+    ref = repo.ref(ws)
+    p = repo.git("fetch", "--no-write-fetch-head", "--no-tags", repo.url, f"+{ref}:{ref}", check=False)
+    if p.returncode != 0:
+        if "couldn't find remote ref" in p.stderr:
+            return "", {"heads": [], "bookmarks": {}}, None
+        raise Error(f"fetch failed:\n{p.stderr.strip()}")
+    sha = repo.git("rev-parse", ref).stdout.strip()
+    data = json.loads(repo.git("cat-file", "-p", f"{sha}:state.json").stdout)
+    mut = repo.git("rev-parse", "-q", "--verify", f"{sha}:mutation", check=False).stdout.strip()
+    return sha, data, mut or None
+
+
+def push_cloud(repo, ws, old, heads, bookmarks, mut):
+    ref = repo.ref(ws)
+    data = {
+        "version": 1,
+        "heads": sorted(heads),
+        "bookmarks": dict(sorted(bookmarks.items())),
+        "host": socket.gethostname(),
+        "time": int(time.time()),
+    }
+    blob = repo.git("hash-object", "-w", "--stdin", input=json.dumps(data, indent=2)).stdout.strip()
+    entries = f"100644 blob {blob}\tstate.json\n"
+    if mut:
+        entries = f"100644 blob {mut}\tmutation\n" + entries
+    tree = repo.git("mktree", input=entries).stdout.strip()
+    parents = []
+    for h in sorted(heads | set(bookmarks.values())):
+        parents += ["-p", h]
+    snap = repo.git("commit-tree", tree, *parents, "-m", f"slcloud {ws}", env=IDENT).stdout.strip()
+    p = repo.git("push", "--porcelain", f"--force-with-lease={ref}:{old}", repo.url, f"{snap}:{ref}", check=False)
+    if p.returncode != 0:
+        if "stale info" in p.stdout + p.stderr or "rejected" in p.stdout + p.stderr:
+            return None
+        raise Error(f"push failed:\n{p.stderr.strip()}")
+    repo.git("update-ref", ref, snap)
+    return snap
+
+
+def merge_bookmarks(base, local, cloud):
+    out = {}
+    for name in set(base) | set(local) | set(cloud):
+        b, l, c = base.get(name), local.get(name), cloud.get(name)
+        v = c if l == b else l  # local unchanged -> take cloud; else local wins
+        if v is not None:
+            out[name] = v
+    return out
+
+
+def pull(repo, nodes):
+    if not nodes:
+        return
+    args = []
+    for n in sorted(nodes):
+        args += ["-r", n]
+    repo.sl("pull", "-q", CLOUD_PATH, *args)
+
+
+def sync_once(repo, ws, base):
+    old, cloud, cloud_mut = fetch_cloud(repo, ws)
+    base_heads, base_bms = set(base["heads"]), base["bookmarks"]
+    local_heads, local_bms = repo.heads(), repo.bookmarks()
+    cloud_heads, cloud_bms = set(cloud["heads"]), cloud["bookmarks"]
+
+    heads = (cloud_heads | (local_heads - base_heads)) - (base_heads - local_heads)
+    bms = merge_bookmarks(base_bms, local_bms, cloud_bms)
+
+    # apply to local checkout: pull first so new descendants make old heads non-heads
+    pull(repo, (heads | set(bms.values())) - local_heads - set(local_bms.values()))
+    if cloud_mut and cloud_mut != base.get("mutation"):
+        repo.import_mutations(cloud_mut)
+    # only hide heads seen at the start: commits made during sync are left alone,
+    # and heads that gained pulled descendants stopped being heads
+    wc = repo.wcparent()
+    stale = (local_heads - heads) & repo.heads()
+    hide = stale - {wc}
+    if hide:
+        args = []
+        for h in sorted(hide):
+            args += ["-r", h]
+        repo.sl("hide", "-q", *args)
+    # hiding can take ancestors that are cloud heads with it
+    visible = set(repo.sl("log", "-r", "draft()", "-T", "{node}\n").stdout.split())
+    pull(repo, heads - visible)
+    cur_bms = repo.bookmarks()  # hide drops bookmarks on hidden commits
+    for name in cur_bms:
+        if name in local_bms and name not in bms:
+            repo.sl("bookmark", "-q", "-d", name)
+    for name, node in bms.items():
+        if cur_bms.get(name) != node:
+            repo.sl("bookmark", "-q", "-f", "-r", node, name)
+
+    snap, mut = old, cloud_mut
+    if not old or heads != cloud_heads or bms != cloud_bms:
+        mut = repo.export_mutations()
+        snap = push_cloud(repo, ws, old, heads, bms, mut)
+        if snap is None:
+            return None
+    # new base is what was merged, not a re-read: local changes made during
+    # sync must count as local additions next time. A wc head kept from hiding
+    # stays in base so it isn't re-added to the cloud.
+    return {"heads": sorted(heads | (stale & {wc})), "bookmarks": bms, "snapshot": snap, "mutation": mut}
+
+
+def locked(dotdir):
+    f = open(os.path.join(dotdir, "slcloud.lock"), "w")
+    fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+def sync(repo, quiet=False):
+    if not load_state(repo.dotdir):
+        raise Error("not joined to a workspace (sl cloud join)")
+    errfile = repo.path("slcloud.error")
+    try:
+        with locked(repo.dotdir):
+            state = load_state(repo.dotdir)
+            ws = state["workspace"]
+            base = {k: state.get(k) for k in ("heads", "bookmarks", "mutation")}
+            for _ in range(MAX_RETRIES):
+                res = sync_once(repo, ws, base)
+                if res:
+                    break
+            else:
+                raise Error("gave up after concurrent updates; retry")
+            state.update(res, last_sync=int(time.time()), ref=repo.ref(ws))
+            save_state(repo.dotdir, state)
+    except Error as e:
+        with open(errfile, "w") as f:
+            f.write(f"{e}\n")
+        raise
+    if os.path.exists(errfile):
+        os.remove(errfile)
+    if not quiet:
+        print(f"synced {ws}: {len(res['heads'])} heads, {len(res['bookmarks'])} bookmarks")
+
+
+def cmd_join(repo, args):
+    ws = sanitize(args.workspace or f"user/{getpass.getuser()}/default")
+    with locked(repo.dotdir):
+        save_state(repo.dotdir, {"workspace": ws, "ref": repo.ref(ws), "heads": [], "bookmarks": {}})
+    print(f"joined {ws} ({repo.url} {repo.ref(ws)})")
+    sync(repo)
+
+
+def cmd_sync(repo, args):
+    sync(repo, quiet=args.quiet)
+
+
+def cmd_fetch(repo, args):
+    state = load_state(repo.dotdir)
+    if state:
+        fetch_cloud(repo, state["workspace"])
+
+
+def cmd_status(repo, args):
+    state = load_state(repo.dotdir)
+    if not state:
+        print("not joined (sl cloud join [workspace])")
+        return
+    ws = state["workspace"]
+    last = state.get("last_sync")
+    print(f"workspace: {ws}\nbackend:   {repo.url} {repo.ref(ws)}")
+    print(f"last sync: {time.ctime(last) if last else 'never'}")
+    fetch_cloud(repo, ws)
+    cloud = cached_cloud(repo.dotdir, state)
+    print(f"incoming:  {describe_incoming(state, cloud) if cloud else 'none'}")
+    pending = repo.heads() != set(state["heads"]) or repo.bookmarks() != state["bookmarks"]
+    print(f"outgoing:  {'local changes not synced' if pending else 'none'}")
+    err = error_line(repo.dotdir)
+    if err:
+        print(err)
+
+
+def cmd_list(repo, args):
+    prefix = f"refs/slcloud/{repo.reponame}/"
+    out = run(["git", "ls-remote", repo.url, prefix + "*"]).stdout
+    cur = (load_state(repo.dotdir) or {}).get("workspace")
+    for line in out.splitlines():
+        ws = line.split("\t")[1][len(prefix):]
+        print(("* " if ws == cur else "  ") + ws)
+
+
+def hook_sync(dotdir):
+    if load_state(dotdir):
+        spawn(dotdir, "-R", os.path.dirname(dotdir), "sync", "-q")
+
+
+def hook_hint(dotdir):
+    state = load_state(dotdir)
+    if not state or "ref" not in state:
+        return
+    err = error_line(dotdir)
+    if err:
+        print(err, file=sys.stderr)
+    cloud = cached_cloud(dotdir, state)
+    if cloud:
+        print(describe_incoming(state, cloud), file=sys.stderr)
+    stamp = os.path.join(dotdir, "slcloud.fetched")
+    try:
+        fresh = time.time() - os.path.getmtime(stamp) < FETCH_INTERVAL
+    except FileNotFoundError:
+        fresh = False
+    if not fresh:
+        open(stamp, "w").close()
+        spawn(dotdir, "-R", os.path.dirname(dotdir), "fetch")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="slcloud", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("-R", "--repository", default=os.getcwd())
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("join", help="join a workspace (default user/<you>/default) and sync")
+    p.add_argument("workspace", nargs="?")
+    p.set_defaults(fn=cmd_join)
+    p = sub.add_parser("sync", help="sync with the joined workspace")
+    p.add_argument("--background", action="store_true", help="detach; for hooks")
+    p.add_argument("-q", "--quiet", action="store_true")
+    p.set_defaults(fn=cmd_sync)
+    sub.add_parser("status", help="show workspace and sync state (default)").set_defaults(fn=cmd_status)
+    sub.add_parser("list", help="list workspaces for this repo").set_defaults(fn=cmd_list)
+    sub.add_parser("fetch", help="refresh cached cloud state without applying it").set_defaults(fn=cmd_fetch)
+    sub.add_parser("hint", help="print incoming changes and sync errors; for the pre-smartlog hook")
+    args = ap.parse_args()
+
+    if args.cmd == "hint" or getattr(args, "background", False):
+        # hook paths: never fail the user's command, stay quiet in our own sl calls
+        if os.environ.get(ENV_SYNCING):
+            return
+        dotdir = find_dotdir(args.repository)
+        if dotdir:
+            (hook_hint if args.cmd == "hint" else hook_sync)(dotdir)
+        return
+    try:
+        (getattr(args, "fn", None) or cmd_status)(Repo(args.repository), args)
+    except Error as e:
+        print(f"slcloud: {e}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()
