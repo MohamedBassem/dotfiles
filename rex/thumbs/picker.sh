@@ -16,6 +16,13 @@ thumbs_dir="${REX_THUMBS_DIR:-${HOME}/.tmux/plugins/tmux-thumbs}"
 thumbs="$thumbs_dir/target/release/thumbs"
 sender="$thumbs_dir/target/release/tmux-thumbs"
 
+# GNU stty on macOS can fail to restore the saved PTY attributes. Prefer
+# macOS's native stty when available.
+stty_bin="stty"
+if [ "$(uname -s)" = Darwin ]; then
+  stty_bin="/bin/stty"
+fi
+
 # macOS ships Bash 3.2, whose read builtin only accepts integer timeouts.
 key_timeout=0.05
 escape_timeout=0.02
@@ -47,7 +54,7 @@ cleanup() {
     wait "$thumbs_pid" 2>/dev/null || true
   fi
   if [ -n "$old_stty" ]; then
-    stty "$old_stty" </dev/tty 2>/dev/null || true
+    "$stty_bin" "$old_stty" </dev/tty 2>/dev/null || true
   fi
   printf '\033[0m\033[?25h'
   rm -rf "$work"
@@ -100,8 +107,8 @@ while [ ! -S "$input_socket" ]; do
   sleep 0.01
 done
 
-old_stty="$(stty -g </dev/tty)"
-stty raw -echo </dev/tty
+old_stty="$("$stty_bin" -g </dev/tty)"
+"$stty_bin" raw -echo </dev/tty
 
 # Read keys separately so completion never waits for another keyboard timeout.
 read_input() {
@@ -159,8 +166,11 @@ reader_pid="$!"
 
 wait "$thumbs_pid" || true
 stop_reader
-stty "$old_stty" </dev/tty
-old_stty=""
+# A failed restore must not discard a completed selection. Cleanup retries
+# it on exit if needed.
+if "$stty_bin" "$old_stty" </dev/tty; then
+  old_stty=""
+fi
 
 if [ ! -s "$result" ]; then
   exit 0
@@ -185,8 +195,13 @@ if [ "$count" -gt 1 ]; then
   paste=1
 fi
 
-# Rex picks up OSC 52 from a terminal and sets the clipboard of the attached
-# client, including on another machine.
+# On a local Mac, use the system pasteboard directly: Rex's OSC 52 clipboard
+# forwarding from floating panes may fail even before the layer closes.
+if command -v pbcopy >/dev/null 2>&1; then
+  printf '%s' "$selected" | pbcopy || true
+fi
+
+# Also emit OSC 52 for attached clients, including on another machine.
 encoded="$(printf '%s' "$selected" | base64 | tr -d '\n')"
 printf '\033]52;c;%s\a' "$encoded"
 
