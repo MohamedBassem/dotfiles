@@ -49,7 +49,7 @@ vim.keymap.set("n", "<Down>", "<C-E>", { desc = "Scroll down" })
 -- switch to normal mode with esc in terminal mode
 vim.keymap.set("t", "<ESC>", "<C-\\><C-n>")
 
--- Let Herdr's prefix+h/j/k/l cross the outermost Neovim window boundary.
+-- Let Herdr's and Rex's prefix+h/j/k/l cross the outermost Neovim window boundary.
 require("herdr_navigation").setup()
 
 -- Quick exit

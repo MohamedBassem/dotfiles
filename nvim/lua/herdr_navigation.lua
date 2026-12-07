@@ -32,6 +32,26 @@ local function focus_herdr(direction)
 	vim.system(command, { text = true }, function() end)
 end
 
+-- Rex's `navigate` action (rex/init.lua) sends <C-w>{h,j,k,l} into Neovim; at
+-- the outermost window we hand focus back to Rex. A block ID also names its
+-- session, so -s keeps the move in the session this Neovim runs in.
+local function focus_rex(direction)
+	local block = vim.env.REX_BLOCK
+	if not block or block == "" then
+		return
+	end
+
+	local rex = vim.fn.exepath("rex")
+	if rex == "" and vim.env.REX_BIN_DIR then
+		rex = vim.env.REX_BIN_DIR .. "/rex"
+	end
+	if vim.fn.executable(rex) ~= 1 then
+		return
+	end
+
+	vim.system({ rex, "focus", "-s", block, direction }, { text = true }, function() end)
+end
+
 function M.navigate(key)
 	local direction = directions[key]
 	if not direction then
@@ -47,6 +67,7 @@ function M.navigate(key)
 	end
 
 	focus_herdr(direction)
+	focus_rex(direction)
 end
 
 function M.setup()
@@ -54,7 +75,7 @@ function M.setup()
 		vim.keymap.set("n", "<C-w>" .. key, function()
 			M.navigate(key)
 		end, {
-			desc = "Navigate " .. direction .. " across Neovim/Herdr",
+			desc = "Navigate " .. direction .. " across Neovim/Herdr/Rex",
 			silent = true,
 		})
 		vim.keymap.set(
@@ -62,7 +83,7 @@ function M.setup()
 			"<C-w>" .. key,
 			string.format([[<C-\><C-n><Cmd>lua require("herdr_navigation").navigate("%s")<CR>]], key),
 			{
-				desc = "Navigate " .. direction .. " across Neovim/Herdr",
+				desc = "Navigate " .. direction .. " across Neovim/Herdr/Rex",
 				silent = true,
 			}
 		)
