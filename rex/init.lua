@@ -104,7 +104,11 @@ rex.action({
 -- the source pane, so the hints sit on the text they label and no pane resizes.
 -- thumbs/picker.sh captures the pane, copies the pick with OSC 52, and pastes
 -- it back into the pane on an uppercase hint or a multi-select.
-local thumbs_picker = os.getenv("HOME") .. "/.config/rex/thumbs/picker.sh"
+--
+-- The picker runs on the server that owns the session, which may be a remote
+-- host with a different $HOME, so its path is resolved there rather than from
+-- this client's environment.
+local thumbs_command = 'exec bash "$HOME/.config/rex/thumbs/picker.sh" "$@"'
 local thumbs_label = "thumbs"
 
 local function find_rect(node, block_id)
@@ -171,7 +175,7 @@ rex.action({
 					flavor = shell,
 					label = thumbs_label,
 					options = {
-						command = { "bash", thumbs_picker, ctx.session_id, ctx.block_id, tostring(size.rows) },
+						command = { "sh", "-c", thumbs_command, "thumbs", ctx.session_id, ctx.block_id, tostring(size.rows) },
 						size = { columns = size.columns, rows = size.rows },
 					},
 				},
